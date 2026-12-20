@@ -468,6 +468,12 @@ sudo dnf install -y mpv-libs-devel pkgconfig alsa-lib-devel libX11-devel libxcb-
 ```
 
 #### macOS
+
+The v0.2.0 Apple silicon ZIP requires Homebrew mpv and its dependencies.
+The bundled libmpv files alone are insufficient because the executable links
+to Homebrew mpv by absolute path. Install mpv before launching the package.
+Source builds also need pkg-config.
+
 ```bash
 brew install mpv pkg-config
 ```
