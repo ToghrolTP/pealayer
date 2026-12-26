@@ -2345,7 +2345,7 @@ fn draw_pwm_editor_row_with_buttons(
                     )
                 })
                 .inner;
-            let slider_changed = slider.changed() && pwm_widget_edit_intent(ui, &slider);
+            let slider_changed = slider.changed() && pwm_widget_edit_intent(ui, &slider, true);
             if slider.changed() && !slider_changed { *percent = before_slider; }
             if let Some(action) = increase {
                 let (app, control) = buttons.expect("action has a source");
@@ -2395,9 +2395,9 @@ fn draw_pwm_editor_row_with_buttons(
             // DragValue can parse its rounded display text on an unchanged
             // blur. That is presentation, not permission to write hardware.
             let numeric_changed = value.changed()
-                && (pwm_widget_edit_intent(ui, &value)
-                    || (value.lost_focus() && session.dirty));
-            if value.has_focus() && pwm_widget_edit_intent(ui, &value) && !value.changed() {
+                && (pwm_widget_edit_intent(ui, &value, false)
+                    || (session.dirty && (value.lost_focus() || (enter && value.has_focus()))));
+            if value.has_focus() && pwm_widget_edit_intent(ui, &value, false) && !value.changed() {
                 // Deferred text parsing still owns a draft until accept/blur.
                 session.dirty |= ui.input(|input| input.events.iter().any(|event|
                     matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)
@@ -2421,16 +2421,21 @@ fn draw_pwm_editor_row_with_buttons(
 
 // A widget can report changed while rounding authoritative telemetry during paint.
 // Only input owned by this widget may create a hardware write.
-fn pwm_widget_edit_intent(ui: &egui::Ui, response: &egui::Response) -> bool {
+fn pwm_widget_edit_intent(ui: &egui::Ui, response: &egui::Response, click_edits: bool) -> bool {
     let (primary, keyboard) = ui.input(|input| (
         input.pointer.button_down(egui::PointerButton::Primary)
             || input.pointer.button_released(egui::PointerButton::Primary),
         input.events.iter().any(|event| matches!(event,
             egui::Event::Text(_) | egui::Event::Paste(_)
-            | egui::Event::Key { pressed: true, .. })),
+            | egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown
+                | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Home
+                | egui::Key::End | egui::Key::PageUp | egui::Key::PageDown
+                | egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })),
     ));
-    (primary && (response.is_pointer_button_down_on() || response.dragged()
-        || response.drag_stopped() || response.clicked_by(egui::PointerButton::Primary)))
+    (primary && (response.dragged_by(egui::PointerButton::Primary)
+        || response.drag_stopped_by(egui::PointerButton::Primary)
+        || (click_edits && (response.is_pointer_button_down_on()
+            || response.clicked_by(egui::PointerButton::Primary)))))
         || (response.has_focus() && keyboard)
 }
 
@@ -11678,6 +11683,40 @@ mod timeline_row_tests {
         assert_eq!(parse_rf_code("1223476"), Some(1_223_476));
         assert_eq!(parse_rf_code(""), None);
         assert_eq!(parse_rf_code("not-a-code"), None);
+    }
+
+    #[test]
+    fn pwm_unchanged_numeric_focus_and_accept_never_dispatch() {
+        for key in [egui::Key::Enter, egui::Key::Tab] {
+            let context = egui::Context::default();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let mut percent = 24.0 / 4095.0 * 100.0;
+            let observed = percent;
+            let mut render = |events| {
+                let output = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+                    transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+                });
+                discard_ui_output(output);
+            };
+            render(Vec::new());
+            let point = egui::pos2(275.0, 20.0);
+            for pressed in [true, false] {
+                render(vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            render(Vec::new());
+            assert!(context.memory(|memory| memory.focused()).is_some(),
+                "Positive focus control must reach the actual numeric editor");
+            render(vec![egui::Event::Key { key, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE }]);
+            render(Vec::new());
+            drop(render);
+            assert_eq!(percent, observed);
+            assert!(receiver.try_recv().is_err(), "Focus/accept without editing must not write PWM");
+        }
     }
 
     #[test]
