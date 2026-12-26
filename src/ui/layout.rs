@@ -2321,6 +2321,7 @@ fn draw_pwm_editor_row_with_buttons(
                     stepped = true;
                 }
             }
+            let before_slider = *percent;
             let slider = ui
                 .scope(|ui| {
                     // `Slider` uses the style's slider width even when wrapped in
@@ -2344,6 +2345,8 @@ fn draw_pwm_editor_row_with_buttons(
                     )
                 })
                 .inner;
+            let slider_changed = slider.changed() && pwm_widget_edit_intent(ui, &slider);
+            if slider.changed() && !slider_changed { *percent = before_slider; }
             if let Some(action) = increase {
                 let (app, control) = buttons.expect("action has a source");
                 if draw_pwm_step_button(ui, app, control, action, editable) {
@@ -2392,21 +2395,43 @@ fn draw_pwm_editor_row_with_buttons(
             // DragValue can parse its rounded display text on an unchanged
             // blur. That is presentation, not permission to write hardware.
             let numeric_changed = value.changed()
-                && (!value.lost_focus() || session.dirty || enter);
+                && (pwm_widget_edit_intent(ui, &value)
+                    || (value.lost_focus() && session.dirty));
+            if value.has_focus() && pwm_widget_edit_intent(ui, &value) && !value.changed() {
+                // Deferred text parsing still owns a draft until accept/blur.
+                session.dirty |= ui.input(|input| input.events.iter().any(|event|
+                    matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)
+                        | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })));
+            }
             if value.changed() && !numeric_changed {
                 *percent = before_number;
             }
             let dragging = slider.dragged() || value.dragged();
-            let changed = slider.changed() || numeric_changed || wheel_steps != 0.0 || stepped;
+            let changed = slider_changed || numeric_changed || wheel_steps != 0.0 || stepped;
             let commit = slider.drag_stopped() || value.drag_stopped()
                 || value.lost_focus() || enter || wheel_steps != 0.0 || stepped
-                || (slider.changed() && !slider.dragged());
+                || (slider_changed && !slider.dragged());
             outcome = session.finish(*percent, changed,
                 value.has_focus() || dragging, dragging, commit, escape);
             ui.data_mut(|data| data.insert_temp(session_id, session));
         },
     );
     outcome
+}
+
+// A widget can report changed while rounding authoritative telemetry during paint.
+// Only input owned by this widget may create a hardware write.
+fn pwm_widget_edit_intent(ui: &egui::Ui, response: &egui::Response) -> bool {
+    let (primary, keyboard) = ui.input(|input| (
+        input.pointer.button_down(egui::PointerButton::Primary)
+            || input.pointer.button_released(egui::PointerButton::Primary),
+        input.events.iter().any(|event| matches!(event,
+            egui::Event::Text(_) | egui::Event::Paste(_)
+            | egui::Event::Key { pressed: true, .. })),
+    ));
+    (primary && (response.is_pointer_button_down_on() || response.dragged()
+        || response.drag_stopped() || response.clicked_by(egui::PointerButton::Primary)))
+        || (response.has_focus() && keyboard)
 }
 
 fn pwm_editor_session_id(ui: &egui::Ui) -> egui::Id {
@@ -2534,8 +2559,6 @@ pub(crate) fn draw_pwm_card_editor(
     row_width: f32,
 ) {
     let value_id = ui.make_persistent_id(("pwm_value", channel.id));
-    let sent_id = ui.make_persistent_id(("pwm_sent_value", channel.id));
-    let last_send_id = ui.make_persistent_id(("pwm_last_send", channel.id));
     let telemetry_raw = capabilities
         .telemetry
         .pwm_values
@@ -2547,21 +2570,9 @@ pub(crate) fn draw_pwm_card_editor(
                 .then_some(capabilities.telemetry.pwm_value.unwrap_or(0))
         })
         .unwrap_or(0);
-    let local_raw = ui.data_mut(|data| data.get_temp::<u16>(value_id));
-    let last_sent = ui.data_mut(|data| data.get_temp::<u16>(sent_id));
-    let last_send = ui.data_mut(|data| data.get_temp::<std::time::Instant>(last_send_id));
-    let awaiting_readback = last_sent.is_some_and(|sent| sent != telemetry_raw)
-        && last_send.is_some_and(|sent_at| sent_at.elapsed() < std::time::Duration::from_secs(1));
-    let displayed_raw = if awaiting_readback {
-        local_raw.unwrap_or(telemetry_raw)
-    } else {
-        telemetry_raw
-    };
-    let mut percent = if awaiting_readback {
-        pwm_percent(displayed_raw)
-    } else {
-        capabilities.pwm_percent(channel.id, displayed_raw)
-    };
+    // Telemetry is physical raw; the editor is logical percent. Never compare
+    // it with a linearly scaled logical draft/last-send cache or curve it twice.
+    let mut percent = capabilities.pwm_percent(channel.id, telemetry_raw);
     // Keep both the edit session and pointer/focus widget identities bound to
     // the actual channel, independent of its row, folder, or sibling actions.
     let editor_id = ui.make_persistent_id(("pwm-card-editor", control.key.as_str(), channel.id));
@@ -11667,6 +11678,25 @@ mod timeline_row_tests {
         assert_eq!(parse_rf_code("1223476"), Some(1_223_476));
         assert_eq!(parse_rf_code(""), None);
         assert_eq!(parse_rf_code("not-a-code"), None);
+    }
+
+    #[test]
+    fn pwm_idle_fractional_telemetry_never_dispatches() {
+        let context = egui::Context::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for observed in [24.0 / 4095.0 * 100.0, 3.0 / 4095.0 * 100.0, 5.3, 0.7, 100.0, 0.0] {
+            for _ in 0..8 {
+                let mut percent = observed;
+                let output = context.run_ui(egui::RawInput::default(), |ui| {
+                    let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+                    assert_eq!(response, PwmEditorResponse::default());
+                    assert_eq!(percent, observed, "Paint must preserve the authoritative sample");
+                    transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+                });
+                discard_ui_output(output);
+            }
+        }
+        assert!(receiver.try_recv().is_err(), "Idle peers must never fight over PWM");
     }
 
     #[test]
