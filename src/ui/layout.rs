@@ -2228,18 +2228,18 @@ fn draw_pwm_editor_row_sized(
 pub(crate) fn draw_pwm_control_editor(
     app: &PealayerApp,
     ui: &mut egui::Ui,
+    capabilities: &crate::four_d::controller::HardwareCapabilities,
     control: &crate::four_d::controller::HardwareControl,
     percent: &mut f64,
     row_width: f32,
 ) -> PwmEditorResponse {
-    let capabilities = app.advertised_hardware();
-    let live = capabilities.as_ref().filter(|caps| caps.board_connected
-        && caps.telemetry.pwm_available != Some(false)
-        && caps.pwm_channels.iter().find(|channel| channel.key == control.key)
-            .and_then(|channel| caps.observed_pwm_percent(channel.id)).is_some());
-    let identity = capabilities.as_ref().map(|caps|
-        (caps.host_instance_id.clone(), caps.connection_generation, caps.pwm_configuration_revision.clone()));
-    let enabled = live.is_some() && !app.estop_active && !control.locked
+    let live = capabilities.board_connected
+        && capabilities.telemetry.pwm_available != Some(false)
+        && capabilities.pwm_channels.iter().find(|channel| channel.key == control.key)
+            .and_then(|channel| capabilities.observed_pwm_percent(channel.id)).is_some();
+    let identity = (&capabilities.host_instance_id, capabilities.connection_generation,
+        &capabilities.pwm_configuration_revision);
+    let enabled = live && !app.estop_active && !control.locked
         && !app.hardware_programming_blocked();
     // A replacement authority must never inherit a focused old editor draft.
     ui.push_id(("live-pwm-editor", &control.key, identity), |ui|
@@ -2317,12 +2317,30 @@ fn draw_pwm_editor_row_with_buttons(
             let observed = *percent;
             let observed_id = session_id.with("observed");
             let previous_observed = ui.data_mut(|data| data.get_temp::<f64>(observed_id));
-            let primary_held = ui.input(|input| input.pointer.button_down(egui::PointerButton::Primary));
+            let gesture_id = session_id.with("gesture-widgets");
+            let gesture_widgets = ui.data_mut(|data| data.get_temp::<[egui::Id; 2]>(gesture_id));
+            let (primary_down, primary_release) = ui.input(|input| (
+                input.pointer.button_down(egui::PointerButton::Primary),
+                input.pointer.button_released(egui::PointerButton::Primary)));
+            let owned_drag = gesture_widgets.is_some_and(|ids|
+                ids.into_iter().any(|id| ui.ctx().is_being_dragged(id)));
+            let previous_drag = ui.data_mut(|data|
+                data.get_temp::<bool>(session_id.with("owned-drag")).unwrap_or(false));
+            let primary_held = (primary_down && owned_drag) || (primary_release && previous_drag);
             // Only this channel's observation matters, not a global revision.
             // A held primary gesture remains explicit ongoing operator intent.
             let invalidated = session.editing && !primary_held
                 && previous_observed.is_some_and(|previous| previous != observed);
-            if invalidated { session = PwmEditorSession::default(); }
+            let epoch_id = session_id.with("numeric-epoch");
+            let mut numeric_epoch = ui.data_mut(|data| data.get_temp::<u64>(epoch_id).unwrap_or(0));
+            if invalidated || (!enabled && session.editing) {
+                if let Some(ids) = gesture_widgets {
+                    ui.memory_mut(|memory| { for id in ids { memory.surrender_focus(id); } });
+                }
+                numeric_epoch = numeric_epoch.wrapping_add(1);
+                ui.data_mut(|data| data.insert_temp(epoch_id, numeric_epoch));
+                session = PwmEditorSession::default();
+            }
             ui.data_mut(|data| data.insert_temp(observed_id, observed));
             *percent = session.begin(observed);
             let before_controls = *percent;
@@ -2383,7 +2401,7 @@ fn draw_pwm_editor_row_with_buttons(
                 *percent = adjusted_pwm(*percent, wheel_steps, modifiers);
             }
             let before_number = *percent;
-            let value = ui
+            let value = ui.push_id(("pwm-number", numeric_epoch), |ui| ui
                 .add_enabled_ui(editable, |ui| {
                     ui.add_sized(
                         [number_width, 24.0],
@@ -2401,8 +2419,14 @@ fn draw_pwm_editor_row_with_buttons(
                         },
                     )
                 })
-                .inner;
+                .inner).inner;
+            ui.data_mut(|data| {
+                data.insert_temp(gesture_id, [slider.id, value.id]);
+                data.insert_temp(session_id.with("owned-drag"),
+                    slider.dragged_by(egui::PointerButton::Primary) || value.dragged_by(egui::PointerButton::Primary));
+            });
             if !enabled || invalidated {
+                value.surrender_focus();
                 *percent = observed;
                 ui.data_mut(|data| data.insert_temp(session_id, PwmEditorSession::default()));
                 return;
@@ -2588,7 +2612,6 @@ pub(crate) fn draw_pwm_card_editor(
     channel: &crate::four_d::controller::HardwareOutput,
     row_width: f32,
 ) {
-    let value_id = ui.make_persistent_id(("pwm_value", channel.id));
     let telemetry_raw = capabilities
         .telemetry
         .pwm_values
@@ -2607,10 +2630,9 @@ pub(crate) fn draw_pwm_card_editor(
     // the actual channel, independent of its row, folder, or sibling actions.
     let editor_id = ui.make_persistent_id(("pwm-card-editor", control.key.as_str(), channel.id));
     let response = ui.scope_builder(egui::UiBuilder::new().id(editor_id), |ui| {
-        draw_pwm_control_editor(app, ui, control, &mut percent, row_width)
+        draw_pwm_control_editor(app, ui, capabilities, control, &mut percent, row_width)
     }).inner;
     let raw = pwm_raw(percent);
-    ui.data_mut(|data| data.insert_temp(value_id, raw));
     if response.changed {
         ui.ctx().request_repaint();
     }

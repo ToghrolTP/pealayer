@@ -736,7 +736,7 @@ pub(crate) fn draw_timeline_live_control(
         let mut percent = capabilities.observed_pwm_percent(channel).unwrap_or(0.0);
         let width = ui.available_width();
         let response = crate::ui::layout::draw_pwm_control_editor(
-            app, ui, control, &mut percent, width,
+            app, ui, capabilities, control, &mut percent, width,
         );
         crate::ui::layout::transmit_pwm_editor_response(
             app,
@@ -2511,7 +2511,7 @@ fn draw_channel_live_control(
         let mut percent = capabilities.observed_pwm_percent(channel).unwrap_or(0.0);
         let width = ui.available_width();
         let pwm_response = crate::ui::layout::draw_pwm_control_editor(
-            app, ui, control, &mut percent, width,
+            app, ui, capabilities, control, &mut percent, width,
         );
         app.hardware_control_pwm_percent = percent;
         crate::ui::layout::transmit_pwm_editor_response(
