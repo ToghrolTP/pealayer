@@ -8919,7 +8919,7 @@ mod timeline_row_tests {
                 let mut percent = 24.007;
                 let output = context.run_ui(egui::RawInput::default(), |ui| {
                     ui.set_width(width);
-                    let response = draw_pwm_control_editor(&app, ui, &control, &mut percent, width);
+                    let response = draw_pwm_control_editor(&app, ui, &crate::four_d::controller::HardwareCapabilities::default(), &control, &mut percent, width);
                     assert_eq!(response, PwmEditorResponse::default());
                     assert!(ui.min_rect().width() <= width + 2.0, "width={width}, density={density:?}: {:?}", ui.min_rect());
                     transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
@@ -11730,6 +11730,46 @@ mod timeline_row_tests {
         assert_eq!(parse_rf_code("1223476"), Some(1_223_476));
         assert_eq!(parse_rf_code(""), None);
         assert_eq!(parse_rf_code("not-a-code"), None);
+    }
+
+    #[test]
+    fn pwm_actual_numeric_typing_and_accept_dispatches() {
+        for key in [egui::Key::Enter, egui::Key::Tab] {
+            let context = egui::Context::default();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let mut percent = 24.0 / 4095.0 * 100.0;
+            let mut render = |events| {
+                let output = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+                    transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+                });
+                discard_ui_output(output);
+            };
+            render(Vec::new());
+            let point = egui::pos2(275.0, 20.0);
+            for pressed in [true, false] {
+                render(vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            render(Vec::new());
+            assert!(context.memory(|memory| memory.focused()).is_some(),
+                "Positive focus control must reach the actual numeric editor");
+            render(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() } },
+                egui::Event::Text("25".into())]);
+            render(vec![egui::Event::Key { key, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE }]);
+            render(Vec::new());
+            drop(render);
+            assert!((percent - 25.0).abs() < 0.001, "Actual text edit must be accepted");
+            match receiver.try_recv().expect("Typed accept must dispatch the intended value") {
+                crate::four_d::engine::EngineMessage::CoalescedControllerIntent { params, .. } =>
+                    assert!((params["percent"].as_f64().unwrap() - 25.0).abs() < 0.05),
+                _ => panic!("Unexpected dispatch type"),
+            }
+        }
     }
 
     #[test]
@@ -16596,6 +16636,7 @@ impl<'a> PealayerTabViewer<'a> {
                                 let analog_menu_sender = self.app.engine_handle.sender.clone();
                                 let analog_menu_live_updates = self.app.live_pwm_updates;
                                 let analog_menu_estop = self.app.estop_active;
+                                let analog_menu_programming = self.app.hardware_programming_blocked();
                                 for track in self
                                     .app
                                     .timeline
@@ -16936,43 +16977,16 @@ impl<'a> PealayerTabViewer<'a> {
                                                 .iter()
                                                 .find(|channel| channel.key == control_key)
                                             {
-                                                let value_id = ui.make_persistent_id((
-                                                    "timeline_context_pwm_value",
-                                                    &control_key,
-                                                ));
-                                                let telemetry_raw = capabilities
-                                                    .telemetry
-                                                    .pwm_values
-                                                    .get(usize::from(channel.id))
-                                                    .copied()
-                                                    .flatten()
-                                                    .or_else(|| {
-                                                        (capabilities.telemetry.pwm_channel
-                                                            == Some(channel.id))
-                                                        .then_some(
-                                                            capabilities
-                                                                .telemetry
-                                                                .pwm_value
-                                                                .unwrap_or(0),
-                                                        )
-                                                    })
-                                                    .unwrap_or(0);
-                                                let mut percent = ui
-                                                    .data_mut(|data| data.get_temp::<f64>(value_id))
-                                                    .unwrap_or_else(|| {
-                                                        capabilities.pwm_percent(
-                                                            channel.id,
-                                                            telemetry_raw,
-                                                        )
-                                                    });
-                                                let pwm_response = draw_pwm_editor_row(
-                                                    ui,
-                                                    &mut percent,
-                                                    !analog_menu_estop && !control.locked,
-                                                );
-                                                ui.data_mut(|data| {
-                                                    data.insert_temp(value_id, percent)
-                                                });
+                                                let observed = capabilities.observed_pwm_percent(channel.id);
+                                                let mut percent = observed.unwrap_or(0.0);
+                                                let enabled = capabilities.board_connected
+                                                    && capabilities.telemetry.pwm_available != Some(false)
+                                                    && observed.is_some() && !analog_menu_estop
+                                                    && !analog_menu_programming && !control.locked;
+                                                let pwm_response = ui.push_id((
+                                                    &control.key, &capabilities.host_instance_id,
+                                                    capabilities.connection_generation, &capabilities.pwm_configuration_revision,
+                                                ), |ui| draw_pwm_editor_row(ui, &mut percent, enabled)).inner;
                                                 transmit_pwm_editor_response_with(
                                                     &analog_menu_sender,
                                                     analog_menu_live_updates,
