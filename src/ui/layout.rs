@@ -2545,7 +2545,10 @@ fn pwm_transmit_due(
     value_changed: bool,
 ) -> bool {
     if response.committed && !response.dragging {
-        return true;
+        // A stationary release is not a new command. Replaying a live value
+        // here can overwrite a later RF/peer command; an unsent final movement
+        // remains exempt from throttling.
+        return !live_updates || response.changed || value_changed;
     }
     if !live_updates || !response.changed {
         return false;
@@ -2590,9 +2593,8 @@ fn transmit_pwm_editor_response_with(
         last_send.map(|last| now.duration_since(last)),
         last_sent != Some(raw),
     );
-    // A release/commit is deliberately exempt from throttling, even when the
-    // rounded value matches the last live tick. That final acknowledged write
-    // makes the board converge on exactly what the user sees.
+    // New final intent bypasses throttling; unchanged live release does not
+    // replay a value over a newer external command.
     if due {
         send_pwm_raw_with(sender, channel, raw);
         ui.data_mut(|data| {
@@ -12050,6 +12052,10 @@ mod timeline_row_tests {
             Some(std::time::Duration::ZERO),
             false,
         ));
+        assert!(!pwm_transmit_due(release, true, Some(std::time::Duration::ZERO), false),
+            "Stationary release cannot replay an already dispatched live value");
+        assert!(pwm_transmit_due(release, true, Some(std::time::Duration::ZERO), true),
+            "A distinct final movement must bypass the throttle");
     }
 
     #[test]
