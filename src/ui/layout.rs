@@ -11847,6 +11847,35 @@ mod timeline_row_tests {
     }
 
     #[test]
+    fn pwm_two_idle_peers_never_republish_low_brightness_readback() {
+        let peers = [egui::Context::default(), egui::Context::default()];
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // Physical samples and controller-owned logical millipercent are
+        // distinct units. No client applies or approximates a gamma curve.
+        for _ in 0..24 {
+            for (raw, logical_milli) in [(1_u16, 227_u32), (3, 682), (6, 1364), (24, 5334)] {
+                let mut caps = crate::four_d::controller::HardwareCapabilities::default();
+                caps.board_connected = true;
+                caps.telemetry.pwm_available = Some(true);
+                caps.telemetry.pwm_values = vec![None, Some(raw)];
+                caps.telemetry.pwm_logical_percent_milli = vec![None, Some(logical_milli)];
+                for peer in &peers {
+                    let observed = caps.observed_pwm_percent(1).expect("Fixture readback");
+                    let mut percent = observed;
+                    let output = peer.run_ui(egui::RawInput::default(), |ui| {
+                        let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+                        assert_eq!(response, PwmEditorResponse::default());
+                        assert_eq!(percent, observed);
+                        transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+                    });
+                    discard_ui_output(output);
+                }
+            }
+        }
+        assert!(receiver.try_recv().is_err(), "Idle peers cannot send corrective or rounded PWM writes");
+    }
+
+    #[test]
     fn pwm_idle_fractional_telemetry_never_dispatches() {
         let context = egui::Context::default();
         let (sender, receiver) = std::sync::mpsc::channel();
