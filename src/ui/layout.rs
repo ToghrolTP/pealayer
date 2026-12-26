@@ -2594,7 +2594,7 @@ fn transmit_pwm_editor_response_with(
         // A new gesture is new operator intent even at an old historic value.
         ui.data_mut(|data| {
             data.remove_temp::<u16>(sent_id);
-            data.remove_temp::<std::time::Instant>(last_send_id);
+            data.remove::<std::time::Instant>(last_send_id);
         });
     }
     ui.data_mut(|data| data.insert_temp(gesture_id, (frame, response.dragging)));
