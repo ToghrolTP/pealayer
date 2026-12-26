@@ -2232,9 +2232,17 @@ pub(crate) fn draw_pwm_control_editor(
     percent: &mut f64,
     row_width: f32,
 ) -> PwmEditorResponse {
-    draw_pwm_editor_row_with_buttons(ui, percent,
-        !app.estop_active && !control.locked && !app.hardware_programming_blocked(),
-        row_width, Some((app, control)))
+    let capabilities = app.advertised_hardware();
+    let live = capabilities.as_ref().filter(|caps| caps.board_connected
+        && caps.telemetry.pwm_available != Some(false));
+    let identity = capabilities.as_ref().map(|caps|
+        (caps.host_instance_id.clone(), caps.connection_generation));
+    let enabled = live.is_some() && !app.estop_active && !control.locked
+        && !app.hardware_programming_blocked();
+    // A replacement authority must never inherit a focused old editor draft.
+    ui.push_id(("live-pwm-editor", &control.key, identity), |ui|
+        draw_pwm_editor_row_with_buttons(ui, percent, enabled,
+            row_width, Some((app, control)))).inner
 }
 
 fn pwm_step_action<'a>(
@@ -2382,6 +2390,11 @@ fn draw_pwm_editor_row_with_buttons(
                     )
                 })
                 .inner;
+            if !enabled {
+                *percent = before_controls;
+                ui.data_mut(|data| data.insert_temp(session_id, PwmEditorSession::default()));
+                return;
+            }
             if non_primary_gesture {
                 // Preserve unsent user intent; disabling a focused numeric
                 // widget can report lost_focus, which is not an Apply action.

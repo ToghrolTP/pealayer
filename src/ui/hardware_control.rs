@@ -733,27 +733,11 @@ pub(crate) fn draw_timeline_live_control(
     control: &HardwareControl,
 ) {
     if let Some(channel) = pwm_channel(capabilities, &control.key) {
-        let value_id = ui.make_persistent_id(("timeline_context_pwm_value", &control.key));
-        let telemetry_raw = capabilities
-            .telemetry
-            .pwm_values
-            .get(usize::from(channel))
-            .copied()
-            .flatten()
-            .or_else(|| {
-                (capabilities.telemetry.pwm_channel == Some(channel))
-                    .then_some(capabilities.telemetry.pwm_value.unwrap_or(0))
-            })
-            .unwrap_or(0);
-        let mut percent = ui
-            .data_mut(|data| data.get_temp::<f64>(value_id))
-            .unwrap_or_else(|| capabilities.pwm_percent(channel, telemetry_raw));
-        let response = crate::ui::layout::draw_pwm_editor_row(
-            ui,
-            &mut percent,
-            !app.estop_active && !control.locked && !app.hardware_programming_blocked(),
+        let mut percent = capabilities.observed_pwm_percent(channel).unwrap_or(0.0);
+        let width = ui.available_width();
+        let response = crate::ui::layout::draw_pwm_control_editor(
+            app, ui, control, &mut percent, width,
         );
-        ui.data_mut(|data| data.insert_temp(value_id, percent));
         crate::ui::layout::transmit_pwm_editor_response(
             app,
             ui,
@@ -2522,11 +2506,14 @@ fn draw_channel_live_control(
             }
         });
     } else if let Some(channel) = pwm_channel(capabilities, &control.key) {
-        let pwm_response = crate::ui::layout::draw_pwm_editor_row(
-            ui,
-            &mut app.hardware_control_pwm_percent,
-            !control.locked,
+        // Idle input is fresh authority readback, not the value captured on open.
+        // The shared session alone retains genuine focused edits.
+        let mut percent = capabilities.observed_pwm_percent(channel).unwrap_or(0.0);
+        let width = ui.available_width();
+        let pwm_response = crate::ui::layout::draw_pwm_control_editor(
+            app, ui, control, &mut percent, width,
         );
+        app.hardware_control_pwm_percent = percent;
         crate::ui::layout::transmit_pwm_editor_response(
             app,
             ui,
