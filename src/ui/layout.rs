@@ -2234,9 +2234,11 @@ pub(crate) fn draw_pwm_control_editor(
 ) -> PwmEditorResponse {
     let capabilities = app.advertised_hardware();
     let live = capabilities.as_ref().filter(|caps| caps.board_connected
-        && caps.telemetry.pwm_available != Some(false));
+        && caps.telemetry.pwm_available != Some(false)
+        && caps.pwm_channels.iter().find(|channel| channel.key == control.key)
+            .and_then(|channel| caps.observed_pwm_percent(channel.id)).is_some());
     let identity = capabilities.as_ref().map(|caps|
-        (caps.host_instance_id.clone(), caps.connection_generation));
+        (caps.host_instance_id.clone(), caps.connection_generation, caps.pwm_configuration_revision.clone()));
     let enabled = live.is_some() && !app.estop_active && !control.locked
         && !app.hardware_programming_blocked();
     // A replacement authority must never inherit a focused old editor draft.
@@ -2312,7 +2314,17 @@ fn draw_pwm_editor_row_with_buttons(
                 data.get_temp::<PwmEditorSession>(session_id).unwrap_or_default()
             });
             session.at_frame(ui.ctx().cumulative_frame_nr());
-            *percent = session.begin(*percent);
+            let observed = *percent;
+            let observed_id = session_id.with("observed");
+            let previous_observed = ui.data_mut(|data| data.get_temp::<f64>(observed_id));
+            let primary_held = ui.input(|input| input.pointer.button_down(egui::PointerButton::Primary));
+            // Only this channel's observation matters, not a global revision.
+            // A held primary gesture remains explicit ongoing operator intent.
+            let invalidated = session.editing && !primary_held
+                && previous_observed.is_some_and(|previous| previous != observed);
+            if invalidated { session = PwmEditorSession::default(); }
+            ui.data_mut(|data| data.insert_temp(observed_id, observed));
+            *percent = session.begin(observed);
             let before_controls = *percent;
             let modifiers = ui.input(|input| input.modifiers);
             let mut stepped = false;
@@ -2390,8 +2402,8 @@ fn draw_pwm_editor_row_with_buttons(
                     )
                 })
                 .inner;
-            if !enabled {
-                *percent = before_controls;
+            if !enabled || invalidated {
+                *percent = observed;
                 ui.data_mut(|data| data.insert_temp(session_id, PwmEditorSession::default()));
                 return;
             }
@@ -11730,6 +11742,29 @@ mod timeline_row_tests {
             assert_eq!(percent, observed);
             assert!(receiver.try_recv().is_err(), "Focus/accept without editing must not write PWM");
         }
+    }
+
+    #[test]
+    fn pwm_new_channel_observation_discards_deferred_draft_without_a_write() {
+        let context = egui::Context::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut percent = 5.334;
+        let output = context.run_ui(egui::RawInput::default(), |ui| {
+            let session_id = pwm_editor_session_id(ui);
+            let frame = context.cumulative_frame_nr();
+            ui.data_mut(|data| {
+                data.insert_temp(session_id, PwmEditorSession {
+                    draft: Some(0.682), editing: true, dirty: true, last_frame: Some(frame),
+                });
+                data.insert_temp(session_id.with("observed"), 0.682_f64);
+            });
+            let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+            assert_eq!(response, PwmEditorResponse::default());
+            assert_eq!(percent, 5.334);
+            transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+        });
+        discard_ui_output(output);
+        assert!(receiver.try_recv().is_err(), "An authoritative RF/peer update cannot commit an old draft");
     }
 
     #[test]
