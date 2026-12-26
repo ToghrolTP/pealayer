@@ -2585,6 +2585,19 @@ fn transmit_pwm_editor_response_with(
     let sent_id = ui.make_persistent_id(("pwm_sent_value", channel));
     let last_send_id = ui.make_persistent_id(("pwm_last_send", channel));
     let now = std::time::Instant::now();
+    let gesture_id = ui.make_persistent_id(("pwm-live-gesture", channel));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let previous = ui.data_mut(|data| data.get_temp::<(u64, bool)>(gesture_id));
+    let was_dragging = previous.is_some_and(|(last, dragging)|
+        dragging && frame.saturating_sub(last) <= 1);
+    if response.dragging && !was_dragging {
+        // A new gesture is new operator intent even at an old historic value.
+        ui.data_mut(|data| {
+            data.remove_temp::<u16>(sent_id);
+            data.remove_temp::<std::time::Instant>(last_send_id);
+        });
+    }
+    ui.data_mut(|data| data.insert_temp(gesture_id, (frame, response.dragging)));
     let last_sent = ui.data_mut(|data| data.get_temp::<u16>(sent_id));
     let last_send = ui.data_mut(|data| data.get_temp::<std::time::Instant>(last_send_id));
     let due = pwm_transmit_due(
@@ -11740,7 +11753,9 @@ mod timeline_row_tests {
             let context = egui::Context::default();
             let (sender, receiver) = std::sync::mpsc::channel();
             let mut percent = 24.0 / 4095.0 * 100.0;
+            let authoritative = percent;
             let mut render = |events| {
+                percent = authoritative;
                 let output = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                     let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
                     transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
@@ -11765,7 +11780,7 @@ mod timeline_row_tests {
                 repeat: false, modifiers: egui::Modifiers::NONE }]);
             render(Vec::new());
             drop(render);
-            assert!((percent - 25.0).abs() < 0.001, "Actual text edit must be accepted");
+            assert_eq!(percent, authoritative, "An idle frame still reads fresh authority until acknowledgment");
             match receiver.try_recv().expect("Typed accept must dispatch the intended value") {
                 crate::four_d::engine::EngineMessage::CoalescedControllerIntent { params, .. } =>
                     assert!((params["percent"].as_f64().unwrap() - 25.0).abs() < 0.05),
@@ -12014,6 +12029,22 @@ mod timeline_row_tests {
         };
         assert!(!committed.should_transmit(true));
         assert!(committed.should_transmit(false));
+    }
+
+    #[test]
+    fn pwm_new_drag_is_new_intent_but_stationary_release_is_not() {
+        let context = egui::Context::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let drag = PwmEditorResponse { changed: true, committed: false, dragging: true };
+        let release = PwmEditorResponse { changed: false, committed: true, dragging: false };
+        for (raw, response) in [(2048, drag), (2048, release),
+            (2048, PwmEditorResponse::default()), (2048, drag), (2100, release)] {
+            let output = context.run_ui(egui::RawInput::default(), |ui|
+                transmit_pwm_editor_response_with(&sender, true, ui, 1, raw, response));
+            discard_ui_output(output);
+        }
+        assert_eq!(receiver.try_iter().count(), 3,
+            "Each new drag sends, duplicate release does not, and distinct final intent sends");
     }
 
     #[test]
