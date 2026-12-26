@@ -145,13 +145,27 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: ${{ matrix.platform }}
+      - name: "🧰 Provision Windows GNU compiler"
+        if: runner.os == 'Windows'
+        id: windows_mingw
+        uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
       - name: "🧰 Install MinGW toolchain"
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          PEALAYER_CI_MSYS2_ROOT: ${{ steps.windows_mingw.outputs.msys2-location }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $mingwBin = 'C:\msys64\mingw64\bin'
+          $mingwBin = Join-Path $env:PEALAYER_CI_MSYS2_ROOT 'mingw64\bin'
           if (-not (Test-Path $mingwBin)) { throw "Missing $mingwBin" }
+          $compilerTarget = & (Join-Path $mingwBin 'gcc.exe') -dumpmachine
+          if ($LASTEXITCODE -ne 0 -or $compilerTarget.Trim() -ne 'x86_64-w64-mingw32') { throw 'Unexpected Windows GNU compiler target' }
+          & (Join-Path $mingwBin 'windres.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Windows GNU resource compiler is unavailable' }
           Add-Content -Path $env:GITHUB_PATH -Value $mingwBin
           rustup target add x86_64-pc-windows-gnu
       - name: "📦 Install Linux native dependencies"

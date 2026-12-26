@@ -2228,13 +2228,23 @@ fn draw_pwm_editor_row_sized(
 pub(crate) fn draw_pwm_control_editor(
     app: &PealayerApp,
     ui: &mut egui::Ui,
+    capabilities: &crate::four_d::controller::HardwareCapabilities,
     control: &crate::four_d::controller::HardwareControl,
     percent: &mut f64,
     row_width: f32,
 ) -> PwmEditorResponse {
-    draw_pwm_editor_row_with_buttons(ui, percent,
-        !app.estop_active && !control.locked && !app.hardware_programming_blocked(),
-        row_width, Some((app, control)))
+    let live = capabilities.board_connected
+        && capabilities.telemetry.pwm_available != Some(false)
+        && capabilities.pwm_channels.iter().find(|channel| channel.key == control.key)
+            .and_then(|channel| capabilities.observed_pwm_percent(channel.id)).is_some();
+    let identity = (&capabilities.host_instance_id, capabilities.connection_generation,
+        &capabilities.pwm_configuration_revision);
+    let enabled = live && !app.estop_active && !control.locked
+        && !app.hardware_programming_blocked();
+    // A replacement authority must never inherit a focused old editor draft.
+    ui.push_id(("live-pwm-editor", &control.key, identity), |ui|
+        draw_pwm_editor_row_with_buttons(ui, percent, enabled,
+            row_width, Some((app, control)))).inner
 }
 
 fn pwm_step_action<'a>(
@@ -2304,7 +2314,35 @@ fn draw_pwm_editor_row_with_buttons(
                 data.get_temp::<PwmEditorSession>(session_id).unwrap_or_default()
             });
             session.at_frame(ui.ctx().cumulative_frame_nr());
-            *percent = session.begin(*percent);
+            let observed = *percent;
+            let observed_id = session_id.with("observed");
+            let previous_observed = ui.data_mut(|data| data.get_temp::<f64>(observed_id));
+            let gesture_id = session_id.with("gesture-widgets");
+            let gesture_widgets = ui.data_mut(|data| data.get_temp::<[egui::Id; 2]>(gesture_id));
+            let (primary_down, primary_release) = ui.input(|input| (
+                input.pointer.button_down(egui::PointerButton::Primary),
+                input.pointer.button_released(egui::PointerButton::Primary)));
+            let owned_drag = gesture_widgets.is_some_and(|ids|
+                ids.into_iter().any(|id| ui.ctx().is_being_dragged(id)));
+            let previous_drag = ui.data_mut(|data|
+                data.get_temp::<bool>(session_id.with("owned-drag")).unwrap_or(false));
+            let primary_held = (primary_down && owned_drag) || (primary_release && previous_drag);
+            // Only this channel's observation matters, not a global revision.
+            // A held primary gesture remains explicit ongoing operator intent.
+            let invalidated = session.editing && !primary_held
+                && previous_observed.is_some_and(|previous| previous != observed);
+            let epoch_id = session_id.with("numeric-epoch");
+            let mut numeric_epoch = ui.data_mut(|data| data.get_temp::<u64>(epoch_id).unwrap_or(0));
+            if invalidated || (!enabled && session.editing) {
+                if let Some(ids) = gesture_widgets {
+                    ui.memory_mut(|memory| { for id in ids { memory.surrender_focus(id); } });
+                }
+                numeric_epoch = numeric_epoch.wrapping_add(1);
+                ui.data_mut(|data| data.insert_temp(epoch_id, numeric_epoch));
+                session = PwmEditorSession::default();
+            }
+            ui.data_mut(|data| data.insert_temp(observed_id, observed));
+            *percent = session.begin(observed);
             let before_controls = *percent;
             let modifiers = ui.input(|input| input.modifiers);
             let mut stepped = false;
@@ -2321,6 +2359,7 @@ fn draw_pwm_editor_row_with_buttons(
                     stepped = true;
                 }
             }
+            let before_slider = *percent;
             let slider = ui
                 .scope(|ui| {
                     // `Slider` uses the style's slider width even when wrapped in
@@ -2344,6 +2383,8 @@ fn draw_pwm_editor_row_with_buttons(
                     )
                 })
                 .inner;
+            let slider_changed = slider.changed() && pwm_widget_edit_intent(ui, &slider, true);
+            if slider.changed() && !slider_changed { *percent = before_slider; }
             if let Some(action) = increase {
                 let (app, control) = buttons.expect("action has a source");
                 if draw_pwm_step_button(ui, app, control, action, editable) {
@@ -2360,7 +2401,7 @@ fn draw_pwm_editor_row_with_buttons(
                 *percent = adjusted_pwm(*percent, wheel_steps, modifiers);
             }
             let before_number = *percent;
-            let value = ui
+            let value = ui.push_id(("pwm-number", numeric_epoch), |ui| ui
                 .add_enabled_ui(editable, |ui| {
                     ui.add_sized(
                         [number_width, 24.0],
@@ -2378,7 +2419,18 @@ fn draw_pwm_editor_row_with_buttons(
                         },
                     )
                 })
-                .inner;
+                .inner).inner;
+            ui.data_mut(|data| {
+                data.insert_temp(gesture_id, [slider.id, value.id]);
+                data.insert_temp(session_id.with("owned-drag"),
+                    slider.dragged_by(egui::PointerButton::Primary) || value.dragged_by(egui::PointerButton::Primary));
+            });
+            if !enabled || invalidated {
+                value.surrender_focus();
+                *percent = observed;
+                ui.data_mut(|data| data.insert_temp(session_id, PwmEditorSession::default()));
+                return;
+            }
             if non_primary_gesture {
                 // Preserve unsent user intent; disabling a focused numeric
                 // widget can report lost_focus, which is not an Apply action.
@@ -2392,21 +2444,48 @@ fn draw_pwm_editor_row_with_buttons(
             // DragValue can parse its rounded display text on an unchanged
             // blur. That is presentation, not permission to write hardware.
             let numeric_changed = value.changed()
-                && (!value.lost_focus() || session.dirty || enter);
+                && (pwm_widget_edit_intent(ui, &value, false)
+                    || (session.dirty && (value.lost_focus() || (enter && value.has_focus()))));
+            if value.has_focus() && pwm_widget_edit_intent(ui, &value, false) && !value.changed() {
+                // Deferred text parsing still owns a draft until accept/blur.
+                session.dirty |= ui.input(|input| input.events.iter().any(|event|
+                    matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)
+                        | egui::Event::Key { key: egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })));
+            }
             if value.changed() && !numeric_changed {
                 *percent = before_number;
             }
             let dragging = slider.dragged() || value.dragged();
-            let changed = slider.changed() || numeric_changed || wheel_steps != 0.0 || stepped;
+            let changed = slider_changed || numeric_changed || wheel_steps != 0.0 || stepped;
             let commit = slider.drag_stopped() || value.drag_stopped()
                 || value.lost_focus() || enter || wheel_steps != 0.0 || stepped
-                || (slider.changed() && !slider.dragged());
+                || (slider_changed && !slider.dragged());
             outcome = session.finish(*percent, changed,
                 value.has_focus() || dragging, dragging, commit, escape);
             ui.data_mut(|data| data.insert_temp(session_id, session));
         },
     );
     outcome
+}
+
+// A widget can report changed while rounding authoritative telemetry during paint.
+// Only input owned by this widget may create a hardware write.
+fn pwm_widget_edit_intent(ui: &egui::Ui, response: &egui::Response, click_edits: bool) -> bool {
+    let (primary, keyboard) = ui.input(|input| (
+        input.pointer.button_down(egui::PointerButton::Primary)
+            || input.pointer.button_released(egui::PointerButton::Primary),
+        input.events.iter().any(|event| matches!(event,
+            egui::Event::Text(_) | egui::Event::Paste(_)
+            | egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown
+                | egui::Key::ArrowLeft | egui::Key::ArrowRight | egui::Key::Home
+                | egui::Key::End | egui::Key::PageUp | egui::Key::PageDown
+                | egui::Key::Backspace | egui::Key::Delete, pressed: true, .. })),
+    ));
+    (primary && (response.dragged_by(egui::PointerButton::Primary)
+        || response.drag_stopped_by(egui::PointerButton::Primary)
+        || (click_edits && (response.is_pointer_button_down_on()
+            || response.clicked_by(egui::PointerButton::Primary)))))
+        || (response.has_focus() && keyboard)
 }
 
 fn pwm_editor_session_id(ui: &egui::Ui) -> egui::Id {
@@ -2466,7 +2545,10 @@ fn pwm_transmit_due(
     value_changed: bool,
 ) -> bool {
     if response.committed && !response.dragging {
-        return true;
+        // A stationary release is not a new command. Replaying a live value
+        // here can overwrite a later RF/peer command; an unsent final movement
+        // remains exempt from throttling.
+        return !live_updates || response.changed || value_changed;
     }
     if !live_updates || !response.changed {
         return false;
@@ -2503,6 +2585,19 @@ fn transmit_pwm_editor_response_with(
     let sent_id = ui.make_persistent_id(("pwm_sent_value", channel));
     let last_send_id = ui.make_persistent_id(("pwm_last_send", channel));
     let now = std::time::Instant::now();
+    let gesture_id = ui.make_persistent_id(("pwm-live-gesture", channel));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let previous = ui.data_mut(|data| data.get_temp::<(u64, bool)>(gesture_id));
+    let was_dragging = previous.is_some_and(|(last, dragging)|
+        dragging && frame.saturating_sub(last) <= 1);
+    if response.dragging && !was_dragging {
+        // A new gesture is new operator intent even at an old historic value.
+        ui.data_mut(|data| {
+            data.remove_temp::<u16>(sent_id);
+            data.remove::<std::time::Instant>(last_send_id);
+        });
+    }
+    ui.data_mut(|data| data.insert_temp(gesture_id, (frame, response.dragging)));
     let last_sent = ui.data_mut(|data| data.get_temp::<u16>(sent_id));
     let last_send = ui.data_mut(|data| data.get_temp::<std::time::Instant>(last_send_id));
     let due = pwm_transmit_due(
@@ -2511,9 +2606,8 @@ fn transmit_pwm_editor_response_with(
         last_send.map(|last| now.duration_since(last)),
         last_sent != Some(raw),
     );
-    // A release/commit is deliberately exempt from throttling, even when the
-    // rounded value matches the last live tick. That final acknowledged write
-    // makes the board converge on exactly what the user sees.
+    // New final intent bypasses throttling; unchanged live release does not
+    // replay a value over a newer external command.
     if due {
         send_pwm_raw_with(sender, channel, raw);
         ui.data_mut(|data| {
@@ -2533,9 +2627,6 @@ pub(crate) fn draw_pwm_card_editor(
     channel: &crate::four_d::controller::HardwareOutput,
     row_width: f32,
 ) {
-    let value_id = ui.make_persistent_id(("pwm_value", channel.id));
-    let sent_id = ui.make_persistent_id(("pwm_sent_value", channel.id));
-    let last_send_id = ui.make_persistent_id(("pwm_last_send", channel.id));
     let telemetry_raw = capabilities
         .telemetry
         .pwm_values
@@ -2547,29 +2638,16 @@ pub(crate) fn draw_pwm_card_editor(
                 .then_some(capabilities.telemetry.pwm_value.unwrap_or(0))
         })
         .unwrap_or(0);
-    let local_raw = ui.data_mut(|data| data.get_temp::<u16>(value_id));
-    let last_sent = ui.data_mut(|data| data.get_temp::<u16>(sent_id));
-    let last_send = ui.data_mut(|data| data.get_temp::<std::time::Instant>(last_send_id));
-    let awaiting_readback = last_sent.is_some_and(|sent| sent != telemetry_raw)
-        && last_send.is_some_and(|sent_at| sent_at.elapsed() < std::time::Duration::from_secs(1));
-    let displayed_raw = if awaiting_readback {
-        local_raw.unwrap_or(telemetry_raw)
-    } else {
-        telemetry_raw
-    };
-    let mut percent = if awaiting_readback {
-        pwm_percent(displayed_raw)
-    } else {
-        capabilities.pwm_percent(channel.id, displayed_raw)
-    };
+    // Telemetry is physical raw; the editor is logical percent. Never compare
+    // it with a linearly scaled logical draft/last-send cache or curve it twice.
+    let mut percent = capabilities.pwm_percent(channel.id, telemetry_raw);
     // Keep both the edit session and pointer/focus widget identities bound to
     // the actual channel, independent of its row, folder, or sibling actions.
     let editor_id = ui.make_persistent_id(("pwm-card-editor", control.key.as_str(), channel.id));
     let response = ui.scope_builder(egui::UiBuilder::new().id(editor_id), |ui| {
-        draw_pwm_control_editor(app, ui, control, &mut percent, row_width)
+        draw_pwm_control_editor(app, ui, capabilities, control, &mut percent, row_width)
     }).inner;
     let raw = pwm_raw(percent);
-    ui.data_mut(|data| data.insert_temp(value_id, raw));
     if response.changed {
         ui.ctx().request_repaint();
     }
@@ -8856,7 +8934,7 @@ mod timeline_row_tests {
                 let mut percent = 24.007;
                 let output = context.run_ui(egui::RawInput::default(), |ui| {
                     ui.set_width(width);
-                    let response = draw_pwm_control_editor(&app, ui, &control, &mut percent, width);
+                    let response = draw_pwm_control_editor(&app, ui, &crate::four_d::controller::HardwareCapabilities::default(), &control, &mut percent, width);
                     assert_eq!(response, PwmEditorResponse::default());
                     assert!(ui.min_rect().width() <= width + 2.0, "width={width}, density={density:?}: {:?}", ui.min_rect());
                     transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
@@ -11670,6 +11748,153 @@ mod timeline_row_tests {
     }
 
     #[test]
+    fn pwm_actual_numeric_typing_and_accept_dispatches() {
+        for key in [egui::Key::Enter, egui::Key::Tab] {
+            let context = egui::Context::default();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let mut percent = 24.0 / 4095.0 * 100.0;
+            let authoritative = percent;
+            let mut render = |events| {
+                percent = authoritative;
+                let output = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+                    transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+                });
+                discard_ui_output(output);
+            };
+            render(Vec::new());
+            let point = egui::pos2(275.0, 20.0);
+            for pressed in [true, false] {
+                render(vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            render(Vec::new());
+            assert!(context.memory(|memory| memory.focused()).is_some(),
+                "Positive focus control must reach the actual numeric editor");
+            render(vec![egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers { ctrl: true, command: true, ..Default::default() } },
+                egui::Event::Text("25".into())]);
+            render(vec![egui::Event::Key { key, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE }]);
+            render(Vec::new());
+            drop(render);
+            assert_eq!(percent, authoritative, "An idle frame still reads fresh authority until acknowledgment");
+            match receiver.try_recv().expect("Typed accept must dispatch the intended value") {
+                crate::four_d::engine::EngineMessage::CoalescedControllerIntent { params, .. } =>
+                    assert!((params["percent"].as_f64().unwrap() - 25.0).abs() < 0.05),
+                _ => panic!("Unexpected dispatch type"),
+            }
+        }
+    }
+
+    #[test]
+    fn pwm_unchanged_numeric_focus_and_accept_never_dispatch() {
+        for key in [egui::Key::Enter, egui::Key::Tab] {
+            let context = egui::Context::default();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let mut percent = 24.0 / 4095.0 * 100.0;
+            let observed = percent;
+            let mut render = |events| {
+                let output = context.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+                    transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+                });
+                discard_ui_output(output);
+            };
+            render(Vec::new());
+            let point = egui::pos2(275.0, 20.0);
+            for pressed in [true, false] {
+                render(vec![egui::Event::PointerMoved(point), egui::Event::PointerButton {
+                    pos: point, button: egui::PointerButton::Primary, pressed,
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            render(Vec::new());
+            assert!(context.memory(|memory| memory.focused()).is_some(),
+                "Positive focus control must reach the actual numeric editor");
+            render(vec![egui::Event::Key { key, physical_key: None, pressed: true,
+                repeat: false, modifiers: egui::Modifiers::NONE }]);
+            render(Vec::new());
+            drop(render);
+            assert_eq!(percent, observed);
+            assert!(receiver.try_recv().is_err(), "Focus/accept without editing must not write PWM");
+        }
+    }
+
+    #[test]
+    fn pwm_new_channel_observation_discards_deferred_draft_without_a_write() {
+        let context = egui::Context::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut percent = 5.334;
+        let output = context.run_ui(egui::RawInput::default(), |ui| {
+            let session_id = pwm_editor_session_id(ui);
+            let frame = context.cumulative_frame_nr();
+            ui.data_mut(|data| {
+                data.insert_temp(session_id, PwmEditorSession {
+                    draft: Some(0.682), editing: true, dirty: true, last_frame: Some(frame),
+                });
+                data.insert_temp(session_id.with("observed"), 0.682_f64);
+            });
+            let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+            assert_eq!(response, PwmEditorResponse::default());
+            assert_eq!(percent, 5.334);
+            transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+        });
+        discard_ui_output(output);
+        assert!(receiver.try_recv().is_err(), "An authoritative RF/peer update cannot commit an old draft");
+    }
+
+    #[test]
+    fn pwm_two_idle_peers_never_republish_low_brightness_readback() {
+        let peers = [egui::Context::default(), egui::Context::default()];
+        let (sender, receiver) = std::sync::mpsc::channel();
+        // Physical samples and controller-owned logical millipercent are
+        // distinct units. No client applies or approximates a gamma curve.
+        for _ in 0..24 {
+            for (raw, logical_milli) in [(1_u16, 227_u32), (3, 682), (6, 1364), (24, 5334)] {
+                let mut caps = crate::four_d::controller::HardwareCapabilities::default();
+                caps.board_connected = true;
+                caps.telemetry.pwm_available = Some(true);
+                caps.telemetry.pwm_values = vec![None, Some(raw)];
+                caps.telemetry.pwm_logical_percent_milli = vec![None, Some(logical_milli)];
+                for peer in &peers {
+                    let observed = caps.observed_pwm_percent(1).expect("Fixture readback");
+                    let mut percent = observed;
+                    let output = peer.run_ui(egui::RawInput::default(), |ui| {
+                        let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+                        assert_eq!(response, PwmEditorResponse::default());
+                        assert_eq!(percent, observed);
+                        transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+                    });
+                    discard_ui_output(output);
+                }
+            }
+        }
+        assert!(receiver.try_recv().is_err(), "Idle peers cannot send corrective or rounded PWM writes");
+    }
+
+    #[test]
+    fn pwm_idle_fractional_telemetry_never_dispatches() {
+        let context = egui::Context::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        for observed in [24.0 / 4095.0 * 100.0, 3.0 / 4095.0 * 100.0, 5.3, 0.7, 100.0, 0.0] {
+            for _ in 0..8 {
+                let mut percent = observed;
+                let output = context.run_ui(egui::RawInput::default(), |ui| {
+                    let response = draw_pwm_editor_row_sized(ui, &mut percent, true, 300.0);
+                    assert_eq!(response, PwmEditorResponse::default());
+                    assert_eq!(percent, observed, "Paint must preserve the authoritative sample");
+                    transmit_pwm_editor_response_with(&sender, true, ui, 1, pwm_raw(percent), response);
+                });
+                discard_ui_output(output);
+            }
+        }
+        assert!(receiver.try_recv().is_err(), "Idle peers must never fight over PWM");
+    }
+
+    #[test]
     fn pwm_editor_maps_full_raw_range_to_decimal_percentages() {
         assert_eq!(pwm_percent(0), 0.0);
         assert_eq!(pwm_percent(4095), 100.0);
@@ -11836,6 +12061,22 @@ mod timeline_row_tests {
     }
 
     #[test]
+    fn pwm_new_drag_is_new_intent_but_stationary_release_is_not() {
+        let context = egui::Context::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let drag = PwmEditorResponse { changed: true, committed: false, dragging: true };
+        let release = PwmEditorResponse { changed: false, committed: true, dragging: false };
+        for (raw, response) in [(2048, drag), (2048, release),
+            (2048, PwmEditorResponse::default()), (2048, drag), (2100, release)] {
+            let output = context.run_ui(egui::RawInput::default(), |ui|
+                transmit_pwm_editor_response_with(&sender, true, ui, 1, raw, response));
+            discard_ui_output(output);
+        }
+        assert_eq!(receiver.try_iter().count(), 3,
+            "Each new drag sends, duplicate release does not, and distinct final intent sends");
+    }
+
+    #[test]
     fn pwm_drag_is_capped_at_thirty_hz_with_an_unthrottled_final_write() {
         let dragging = PwmEditorResponse {
             changed: true,
@@ -11871,6 +12112,10 @@ mod timeline_row_tests {
             Some(std::time::Duration::ZERO),
             false,
         ));
+        assert!(!pwm_transmit_due(release, true, Some(std::time::Duration::ZERO), false),
+            "Stationary release cannot replay an already dispatched live value");
+        assert!(pwm_transmit_due(release, true, Some(std::time::Duration::ZERO), true),
+            "A distinct final movement must bypass the throttle");
     }
 
     #[test]
@@ -16457,6 +16702,7 @@ impl<'a> PealayerTabViewer<'a> {
                                 let analog_menu_sender = self.app.engine_handle.sender.clone();
                                 let analog_menu_live_updates = self.app.live_pwm_updates;
                                 let analog_menu_estop = self.app.estop_active;
+                                let analog_menu_programming = self.app.hardware_programming_blocked();
                                 for track in self
                                     .app
                                     .timeline
@@ -16797,43 +17043,16 @@ impl<'a> PealayerTabViewer<'a> {
                                                 .iter()
                                                 .find(|channel| channel.key == control_key)
                                             {
-                                                let value_id = ui.make_persistent_id((
-                                                    "timeline_context_pwm_value",
-                                                    &control_key,
-                                                ));
-                                                let telemetry_raw = capabilities
-                                                    .telemetry
-                                                    .pwm_values
-                                                    .get(usize::from(channel.id))
-                                                    .copied()
-                                                    .flatten()
-                                                    .or_else(|| {
-                                                        (capabilities.telemetry.pwm_channel
-                                                            == Some(channel.id))
-                                                        .then_some(
-                                                            capabilities
-                                                                .telemetry
-                                                                .pwm_value
-                                                                .unwrap_or(0),
-                                                        )
-                                                    })
-                                                    .unwrap_or(0);
-                                                let mut percent = ui
-                                                    .data_mut(|data| data.get_temp::<f64>(value_id))
-                                                    .unwrap_or_else(|| {
-                                                        capabilities.pwm_percent(
-                                                            channel.id,
-                                                            telemetry_raw,
-                                                        )
-                                                    });
-                                                let pwm_response = draw_pwm_editor_row(
-                                                    ui,
-                                                    &mut percent,
-                                                    !analog_menu_estop && !control.locked,
-                                                );
-                                                ui.data_mut(|data| {
-                                                    data.insert_temp(value_id, percent)
-                                                });
+                                                let observed = capabilities.observed_pwm_percent(channel.id);
+                                                let mut percent = observed.unwrap_or(0.0);
+                                                let enabled = capabilities.board_connected
+                                                    && capabilities.telemetry.pwm_available != Some(false)
+                                                    && observed.is_some() && !analog_menu_estop
+                                                    && !analog_menu_programming && !control.locked;
+                                                let pwm_response = ui.push_id((
+                                                    &control.key, &capabilities.host_instance_id,
+                                                    capabilities.connection_generation, &capabilities.pwm_configuration_revision,
+                                                ), |ui| draw_pwm_editor_row(ui, &mut percent, enabled)).inner;
                                                 transmit_pwm_editor_response_with(
                                                     &analog_menu_sender,
                                                     analog_menu_live_updates,
